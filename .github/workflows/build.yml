@@ -1,0 +1,235 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # Один и тот же ключ подписи, чтобы обновления ставились поверх
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore
+
+      - name: Создать проект
+        run: |
+          mkdir -p app/src/main/java/com/helper/app
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "com.helper.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.helper.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+          }
+
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.09.02"))
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.2")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="Помощник"
+                  android:allowBackup="false"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/helper/app/MainActivity.kt <<'EOF'
+          package com.helper.app
+
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.unit.dp
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          data class Msg(val role: String, val text: String)
+
+          fun ask(key: String, history: List<Msg>): String {
+              val messages = JSONArray()
+              history.takeLast(21).forEach {
+                  messages.put(JSONObject().put("role", it.role).put("content", it.text))
+              }
+              val body = JSONObject()
+                  .put("model", "claude-haiku-5-5")
+                  .put("max_tokens", 1024)
+                  .put("system", "Ты дружелюбный помощник в телефоне. Отвечай по-русски и коротко. Не выдумывай: если не знаешь или не можешь, скажи прямо.")
+                  .put("messages", messages)
+              val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
+              c.requestMethod = "POST"
+              c.connectTimeout = 20000
+              c.readTimeout = 60000
+              c.doOutput = true
+              c.setRequestProperty("content-type", "application/json")
+              c.setRequestProperty("x-api-key", key)
+              c.setRequestProperty("anthropic-version", "2023-06-01")
+              c.outputStream.use { it.write(body.toString().toByteArray()) }
+              val ok = c.responseCode in 200..299
+              val text = (if (ok) c.inputStream else c.errorStream).bufferedReader().use { it.readText() }
+              if (!ok) error("Ошибка ${c.responseCode}: $text")
+              val content = JSONObject(text).getJSONArray("content")
+              return (0 until content.length())
+                  .map { content.getJSONObject(it).optString("text") }
+                  .joinToString("")
+          }
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val prefs = getSharedPreferences("settings", MODE_PRIVATE)
+                  setContent {
+                      MaterialTheme(colorScheme = darkColorScheme()) {
+                          Surface(Modifier.fillMaxSize()) {
+                              var key by remember { mutableStateOf(prefs.getString("key", "") ?: "") }
+                              var settings by remember { mutableStateOf(key.isBlank()) }
+                              var input by remember { mutableStateOf("") }
+                              var busy by remember { mutableStateOf(false) }
+                              var failure by remember { mutableStateOf("") }
+                              val chat = remember { mutableStateListOf<Msg>() }
+                              val scope = rememberCoroutineScope()
+
+                              Column(Modifier.fillMaxSize().padding(12.dp)) {
+                                  TextButton(onClick = { settings = !settings }) { Text("Настройки") }
+                                  if (settings) {
+                                      OutlinedTextField(
+                                          value = key,
+                                          onValueChange = {
+                                              key = it.trim()
+                                              prefs.edit().putString("key", key).apply()
+                                          },
+                                          label = { Text("API-ключ") },
+                                          visualTransformation = PasswordVisualTransformation(),
+                                          modifier = Modifier.fillMaxWidth()
+                                      )
+                                  }
+                                  LazyColumn(Modifier.weight(1f).fillMaxWidth(), reverseLayout = true) {
+                                      items(chat.asReversed()) {
+                                          Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                                              Text(
+                                                  (if (it.role == "user") "Вы: " else "Помощник: ") + it.text,
+                                                  Modifier.padding(12.dp)
+                                              )
+                                          }
+                                      }
+                                  }
+                                  if (failure.isNotEmpty()) Text(failure, color = MaterialTheme.colorScheme.error, maxLines = 5)
+                                  if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                                  OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), label = { Text("Сообщение") })
+                                  Button(
+                                      enabled = !busy && input.isNotBlank() && key.isNotBlank(),
+                                      onClick = {
+                                          val question = Msg("user", input.trim())
+                                          chat.add(question)
+                                          input = ""
+                                          failure = ""
+                                          busy = true
+                                          scope.launch {
+                                              try {
+                                                  val history = chat.toList()
+                                                  val answer = withContext(Dispatchers.IO) { ask(key, history) }
+                                                  chat.add(Msg("assistant", answer))
+                                              } catch (e: Exception) {
+                                                  chat.remove(question)
+                                                  input = question.text
+                                                  failure = e.message ?: "Нет связи"
+                                              }
+                                              busy = false
+                                          }
+                                      }
+                                  ) { Text("Отправить") }
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Собрать APK
+        run: gradle assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helper-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
